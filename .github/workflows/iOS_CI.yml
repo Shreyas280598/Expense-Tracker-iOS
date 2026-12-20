@@ -1,0 +1,165 @@
+name: iOS CI
+
+on:
+  push:
+    branches: ["develop", "main", "feature/*"]
+    tags:
+      - "v*"
+  pull_request:
+    branches: ["develop", "feature/test/*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test_job:
+    name: Run Unit Tests
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run Unit Tests
+        env:
+          SCHEME: "Expense Tracker"
+          PROJECT: "Expense Tracker.xcodeproj"
+        run: |
+          DEST=$(xcrun simctl list devices available iPhone -j \
+            | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          for _, devs in sorted(data.items(), reverse=True):
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d['name']:
+                      print(f\"platform=iOS Simulator,id={d['udid']}\")
+                      sys.exit(0)
+          ")
+          echo "Using simulator: $DEST"
+          xcodebuild test \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "$DEST" \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-test-results
+          path: TestResults.xcresult
+          retention-days: 14
+
+  build_job:
+    name: Archive and Publish Release IPA
+    runs-on: macos-15
+    needs: test_job
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install Signing Certificate and Profile
+        id: signing
+        if: >-
+          github.ref == 'refs/heads/main' ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          github.event_name == 'workflow_dispatch'
+        env:
+          CERT_B64: ${{ secrets.IOS_BUILD_CERT_BASE64 }}
+          P12_PASS: ${{ secrets.IOS_P12_PASSWORD }}
+          PP_B64: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          KC_PASS: ${{ secrets.IOS_KEYCHAIN_PASSWORD }}
+        run: |
+          if [ -z "$CERT_B64" ] || [ -z "$P12_PASS" ] \
+            || [ -z "$PP_B64" ] || [ -z "$KC_PASS" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Signing secrets missing; unsigned check."
+            exit 0
+          fi
+
+          CERT="$RUNNER_TEMP/build_certificate.p12"
+          PP="$RUNNER_TEMP/build_pp.mobileprovision"
+          KC="$RUNNER_TEMP/app-signing.keychain-db"
+
+          echo -n "$CERT_B64" | base64 --decode -o "$CERT"
+          echo -n "$PP_B64" | base64 --decode -o "$PP"
+
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+
+          security import "$CERT" -P "$P12_PASS" \
+            -A -t cert -f pkcs12 -k "$KC"
+          security list-keychain -d user -s "$KC"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$PP" ~/Library/MobileDevice/Provisioning\ Profiles/
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Unsigned Release Build Check
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          xcodebuild clean build \
+            -project "Expense Tracker.xcodeproj" \
+            -scheme "Expense Tracker" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Archive and Export Signed IPA
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          xcodebuild clean archive \
+            -project "Expense Tracker.xcodeproj" \
+            -scheme "Expense Tracker" \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/ExpenseTracker.xcarchive" \
+            -destination "generic/platform=iOS"
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/ExpenseTracker.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist \
+            -exportPath build/ipa
+
+      - name: Upload Signed IPA Artifact
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: expense-tracker-ios-ipa
+          path: build/ipa/*.ipa
+          retention-days: 30
+
+      - name: Create GitHub Release
+        if: >-
+          steps.signing.outputs.signed == 'true' &&
+          startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/ipa/*.ipa
+          generate_release_notes: true
+
+      - name: Clean up keychain and certs
+        if: always()
+        run: |
+          KC="$RUNNER_TEMP/app-signing.keychain-db"
+          security delete-keychain "$KC" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/build_certificate.p12"
+          rm -f "$RUNNER_TEMP/build_pp.mobileprovision"
